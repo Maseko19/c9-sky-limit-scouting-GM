@@ -1,0 +1,11 @@
+﻿
+# Secrets, local docs, and data/media files
+.env
+info/
+*.mp4
+*.zip
+*.zst
+*.jsonl
+*.parquet
+*.sqlite
+*.duckdb
