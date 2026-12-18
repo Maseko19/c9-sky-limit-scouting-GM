@@ -1,0 +1,44 @@
+{
+  "total_rounds": 960,
+  "kill_majority_rate": 0.4854,
+  "first_kill_rate": 0.4906,
+  "first_death_rate": 0.5094,
+  "avg_traded_deaths_per_round": 0.9052,
+  "test_metrics": {
+    "dummy_most_frequent": {
+      "acc": 0.5291,
+      "prec": 0.0,
+      "rec": 0.0,
+      "f1": 0.0,
+      "roc_auc": 0.5
+    },
+    "logreg_balanced": {
+      "acc": 0.6893,
+      "prec": 0.6737,
+      "rec": 0.6598,
+      "f1": 0.6667,
+      "roc_auc": 0.6664
+    },
+    "random_forest_balanced": {
+      "acc": 0.6893,
+      "prec": 0.6737,
+      "rec": 0.6598,
+      "f1": 0.6667,
+      "roc_auc": 0.6919
+    },
+    "hgb_balanced": {
+      "acc": 0.6602,
+      "prec": 0.6517,
+      "rec": 0.5979,
+      "f1": 0.6237,
+      "roc_auc": 0.6833
+    },
+    "voting_soft_3": {
+      "acc": 0.6893,
+      "prec": 0.6737,
+      "rec": 0.6598,
+      "f1": 0.6667,
+      "roc_auc": 0.6826
+    }
+  }
+}

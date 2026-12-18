@@ -9,3 +9,5 @@ info/
 *.parquet
 *.sqlite
 *.duckdb
+__pycache__/
+*.pyc
