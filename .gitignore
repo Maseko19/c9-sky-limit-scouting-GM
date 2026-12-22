@@ -1,13 +1,34 @@
-﻿
-# Secrets, local docs, and data/media files
+﻿# Environment & secrets
 .env
-info/
-*.mp4
-*.zip
-*.zst
-*.jsonl
-*.parquet
-*.sqlite
-*.duckdb
+.env.*
+!.env.example
+
+# Python / IDE / tooling
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+*.egg-info/
+dist/
+build/
+
+# Offline study clone (keep outside repo if possible)
+PythonDataScienceHandbook/
+
+# Local backups, exports & scratch scripts
+app/streamlit_app_BKP.py
+c9_scored_series_*.csv
+series.csv
+decompressor.py
+inspect_*.py
+kills.py
+
+# Large datasets & trained model weights (regenerate via src/ scripts)
+data/*.parquet
+data/*.csv
+artifacts/*.joblib
