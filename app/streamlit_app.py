@@ -4,6 +4,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 
+import altair as alt
 from dotenv import load_dotenv
 import joblib
 import numpy as np
@@ -19,6 +20,14 @@ ARTIFACT_PATH = PROJECT_ROOT / "artifacts" / "round_coach_rf.joblib"
 SUMMARY_PATH = PROJECT_ROOT / "artifacts" / "coaching_summary.json"
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+MODEL_SHORT_LABELS = {
+    "dummy_most_frequent": "Dummy",
+    "logreg_balanced": "LogReg",
+    "random_forest_balanced": "RF",
+    "hgb_balanced": "HGB",
+    "voting_soft_3": "Voting",
+}
 
 st.set_page_config(
     page_title="Cloud9 VALORANT Scouting & Coaching Copilot",
@@ -90,6 +99,18 @@ def score_rounds(df: pd.DataFrame, bundle: dict) -> pd.DataFrame:
     return scored
 
 
+def clean_feature_name(raw: str) -> str:
+    name = str(raw)
+    for prefix in ("num__", "cat__", "remainder__", "passthrough__"):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    if name.startswith("c9_side_"):
+        name = f"side={name.removeprefix('c9_side_')}"
+    if "has_extreme_coord" in name:
+        name = name.replace("has_extreme_coord", "extreme_coord")
+    return name
+
+
 def extract_feature_importances(bundle: dict) -> pd.DataFrame | None:
     pipeline = bundle.get("pipeline")
     if pipeline is None or not hasattr(pipeline, "named_steps"):
@@ -109,12 +130,21 @@ def extract_feature_importances(bundle: dict) -> pd.DataFrame | None:
         return None
 
     names = None
-    preprocessor = steps.get("preprocess") or steps.get("preprocessor")
-    if preprocessor is not None and hasattr(preprocessor, "get_feature_names_out"):
-        try:
-            names = list(preprocessor.get_feature_names_out())
-        except Exception:
-            names = None
+    for key in ("preprocess", "preprocessor", "prep", "ct"):
+        if key in steps and hasattr(steps[key], "get_feature_names_out"):
+            try:
+                names = [clean_feature_name(n) for n in steps[key].get_feature_names_out()]
+                break
+            except Exception:
+                pass
+    if names is None:
+        for step in steps.values():
+            if hasattr(step, "get_feature_names_out"):
+                try:
+                    names = [clean_feature_name(n) for n in step.get_feature_names_out()]
+                    break
+                except Exception:
+                    continue
 
     importances = np.asarray(estimator.feature_importances_, dtype=float)
     if names is None or len(names) != len(importances):
@@ -139,29 +169,26 @@ def deterministic_brief(summary: dict, active_slice: dict) -> list[str]:
 
     return [
         (
-            f"**Dataset Scope:** {summary['total_rounds']} rounds evaluated; "
-            f"round kill-majority rate is {summary['kill_majority_rate'] * 100:.1f}%, "
-            f"first-kill rate is {summary['first_kill_rate'] * 100:.1f}%, "
-            f"first-death rate is {summary['first_death_rate'] * 100:.1f}%, and average "
-            f"refrag/traded deaths per round is {summary['avg_traded_deaths_per_round']:.2f}."
+            f"**Dataset Scope:** {summary['total_rounds']} rounds across held-out evaluation; "
+            f"kill-majority {summary['kill_majority_rate'] * 100:.1f}%, "
+            f"first-kill {summary['first_kill_rate'] * 100:.1f}%, "
+            f"first-death {summary['first_death_rate'] * 100:.1f}%, "
+            f"avg refrag/traded deaths {summary['avg_traded_deaths_per_round']:.2f}."
         ),
         (
-            f"**Model Reliability (Unseen Series):** `random_forest_balanced` achieves "
+            f"**Model Reliability:** `random_forest_balanced` reaches "
             f"{rf.get('roc_auc', 0):.4f} ROC-AUC and {rf.get('acc', 0):.4f} accuracy "
-            f"(vs. {dummy.get('acc', 0):.4f} dummy accuracy / {dummy.get('roc_auc', 0):.4f} ROC-AUC) "
-            f"using strictly early/contextual features with no end-of-round kill/trade leakage."
+            f"vs. {dummy.get('acc', 0):.4f} dummy accuracy / {dummy.get('roc_auc', 0):.4f} ROC-AUC "
+            f"on leak-free grouped splits."
         ),
         (
-            f"**Coaching Focus:** Prioritize opening-duel discipline (`c9_first_kill` vs. "
-            f"`c9_first_death`) and refrag/traded-death spacing (`c9_traded_deaths`) "
-            f"so early advantages convert into round kill control."
+            f"**Coaching Focus:** Protect opening duels (`c9_first_kill` vs. `c9_first_death`) "
+            f"and tighten refrag spacing (`c9_traded_deaths`) to convert early picks into kill control."
         ),
         (
-            f"**Active Filter Slice ({scope_label}, side={active_slice['c9_side']}, "
-            f"FK={active_slice['c9_first_kill']}, FD={active_slice['c9_first_death']}):** "
-            f"{active_slice['rounds']} rounds selected | "
-            f"actual kill-majority rate: {active_slice['actual_kill_majority_rate'] * 100:.1f}% | "
-            f"mean predicted kill-majority probability: {active_slice['mean_pred_prob'] * 100:.1f}%."
+            f"**Active Slice ({scope_label}):** {active_slice['rounds']} rounds | "
+            f"actual kill-majority {active_slice['actual_kill_majority_rate'] * 100:.1f}% | "
+            f"mean predicted {active_slice['mean_pred_prob'] * 100:.1f}%."
         ),
     ]
 
@@ -170,14 +197,12 @@ def build_prompt(summary: dict, active_slice: dict) -> str:
     return (
         "You are a VALORANT esports analyst writing a concise, grounded scouting brief for Cloud9. "
         "Use ONLY the JSON numbers provided below—do not invent maps, agents, economy states, or extra metrics. "
-        "Explicitly state all active filter values (series_id, c9_side, c9_first_kill, c9_first_death) "
-        "whenever citing slice stats so round counts are never ambiguous. "
-        "Treat c9_traded_deaths strictly as refrag/traded deaths after a Cloud9 death—never as a "
-        "general trade-efficiency score. "
-        "Structure your response into 3 short sections:\n"
+        "Do NOT dump raw filter key=value strings in prose; mention the slice naturally (e.g., series ID and any non-All filter). "
+        "Treat c9_traded_deaths strictly as refrag/traded deaths after a Cloud9 death—never as a general trade-efficiency score. "
+        "Keep strictly to these 3 numbered sections with NO extra numbered items (4, 5, 6 are forbidden):\n"
         "1. Round Kill-Majority and Opening-Duel Tendencies\n"
         "2. Honest Interpretation of Model's Unseen-Series Accuracy and ROC-AUC\n"
-        "3. Three Concrete VOD Review Priorities for Coaching\n\n"
+        "3. Three Concrete VOD Review Priorities (use nested bullets - under section 3)\n\n"
         f"GLOBAL_SUMMARY_JSON:\n{json.dumps(summary, indent=2)}\n\n"
         f"ACTIVE_SLICE_JSON:\n{json.dumps(active_slice, indent=2)}"
     )
@@ -224,8 +249,7 @@ def generate_openrouter_brief(
     )
     try:
         with urllib.request.urlopen(req, timeout=45) as resp:
-            raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
+            data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"OpenRouter HTTP {exc.code}: {detail}") from exc
@@ -240,14 +264,9 @@ def generate_openrouter_brief(
         raise RuntimeError(f"OpenRouter returned no choices: {data}")
 
     message = choices[0].get("message") or {}
-    content = (message.get("content") or "").strip()
+    content = (message.get("content") or "").strip() or (message.get("reasoning") or "").strip()
     if not content:
-        content = (message.get("reasoning") or "").strip()
-
-    if not content:
-        raise RuntimeError(
-            f"Model returned empty text. Raw response snippet: {str(data)[:400]}"
-        )
+        raise RuntimeError(f"Model returned empty text: {str(data)[:400]}")
 
     routed_model = data.get("model", model_name)
     return f"*Routed model: `{routed_model}`*\n\n{content}"
@@ -256,8 +275,8 @@ def generate_openrouter_brief(
 def main() -> None:
     st.title("Cloud9 VALORANT Round Scouting & Coaching Copilot")
     st.caption(
-        "Backed by leak-free grouped validation (`series_id`), "
-        "`artifacts/round_coach_rf.joblib`, and `artifacts/coaching_summary.json`."
+        "Leak-free `series_id` grouped validation · "
+        "`artifacts/round_coach_rf.joblib` · `artifacts/coaching_summary.json`"
     )
 
     summary = load_summary()
@@ -273,19 +292,31 @@ def main() -> None:
     k4.metric("First Death Rate", f"{summary['first_death_rate'] * 100:.1f}%")
     k5.metric("RF Test ROC-AUC", f"{rf_metrics.get('roc_auc', 0):.4f}")
 
-    with st.expander("Leakage Audit & Feature Contract"):
+    with st.expander("Leakage Audit & Feature Contract", expanded=True):
         st.markdown(
-            "* **Allowed model inputs (5 features):** `round_seq`, `c9_first_kill`, "
-            "`c9_first_death`, `c9_side`, `has_extreme_coord`\n"
-            "* **Excluded post-round / outcome columns:** `c9_kills`, `c9_deaths`, "
-            "`c9_traded_deaths`, `c9_round_kill_majority`\n"
-            "* **Split strategy:** `GroupShuffleSplit` grouped by `series_id` so unseen "
-            "matches evaluate generalization without series leakage."
+            "* **Allowed inputs (5 features):** `round_seq`, `c9_first_kill`, `c9_first_death`, `c9_side`, `has_extreme_coord`\n"
+            "* **Excluded outcome columns:** `c9_kills`, `c9_deaths`, `c9_traded_deaths`, `c9_round_kill_majority`\n"
+            "* **Split:** `GroupShuffleSplit` on `series_id` (no cross-match leakage)"
         )
         imp_df = extract_feature_importances(bundle)
         if imp_df is not None:
-            st.caption("Top Random Forest Feature Importances (Leak-Free Inputs)")
-            st.bar_chart(imp_df.head(10).set_index("feature")["importance"])
+            st.caption(
+                f"Feature importances ({len(imp_df)} encoded columns from 5 logical inputs, e.g. one-hot `c9_side`)"
+            )
+            chart_imp = (
+                alt.Chart(imp_df.head(10))
+                .mark_bar()
+                .encode(
+                    x=alt.X("feature:N", sort="-y", axis=alt.Axis(labelAngle=-20, title=None)),
+                    y=alt.Y(
+                        "importance:Q",
+                        scale=alt.Scale(domain=[0, float(imp_df["importance"].max()) * 1.15]),
+                    ),
+                    tooltip=["feature", alt.Tooltip("importance:Q", format=".4f")],
+                )
+                .properties(height=220)
+            )
+            st.altair_chart(chart_imp, use_container_width=True)
 
     st.subheader("Held-Out Test Series Benchmarks")
     benchmarks_df = (
@@ -293,7 +324,24 @@ def main() -> None:
         .rename_axis("model")
         .reset_index()
     )
-    st.dataframe(benchmarks_df, use_container_width=True, hide_index=True)
+    b_col1, b_col2 = st.columns([3, 2])
+    with b_col1:
+        st.dataframe(benchmarks_df, use_container_width=True, hide_index=True)
+    with b_col2:
+        if "roc_auc" in benchmarks_df.columns:
+            auc_df = benchmarks_df.copy()
+            auc_df["model_short"] = auc_df["model"].map(lambda m: MODEL_SHORT_LABELS.get(m, m))
+            auc_chart = (
+                alt.Chart(auc_df)
+                .mark_bar()
+                .encode(
+                    x=alt.X("model_short:N", sort="-y", axis=alt.Axis(labelAngle=0, title=None)),
+                    y=alt.Y("roc_auc:Q", scale=alt.Scale(domain=[0, 1]), title="ROC-AUC"),
+                    tooltip=["model", alt.Tooltip("roc_auc:Q", format=".4f")],
+                )
+                .properties(height=220)
+            )
+            st.altair_chart(auc_chart, use_container_width=True)
 
     st.subheader("Interactive Round Explorer & Probability Scorer")
     col_series, col_side, col_fk, col_fd = st.columns(4)
@@ -323,11 +371,25 @@ def main() -> None:
         filtered = filtered[filtered["c9_first_death"] == (1 if selected_fd == "Yes (1)" else 0)]
 
     if filtered.empty:
-        st.info("No rounds match the selected filters. Adjust your filters to see predictions.")
+        st.info("No rounds match the selected filters.")
         st.stop()
 
     scored = score_rounds(filtered, bundle)
+    scored_display = scored.copy()
+    scored_display["game_short"] = scored_display["game_id"].astype(str).str.slice(0, 8) + "…"
+
     display_cols = [
+        "series_id",
+        "game_short",
+        "round_seq",
+        "c9_side",
+        "c9_first_kill",
+        "c9_first_death",
+        "c9_traded_deaths",
+        "c9_round_kill_majority",
+        "pred_kill_majority_prob",
+    ]
+    export_cols = [
         "series_id",
         "game_id",
         "round_seq",
@@ -338,74 +400,140 @@ def main() -> None:
         "c9_round_kill_majority",
         "pred_kill_majority_prob",
     ]
-    st.dataframe(scored[display_cols], use_container_width=True, hide_index=True)
+
+    st.caption(
+        f"Slice Summary — Rounds: {len(scored)} | "
+        f"FK: {scored['c9_first_kill'].mean() * 100:.1f}% | "
+        f"FD: {scored['c9_first_death'].mean() * 100:.1f}% | "
+        f"Avg Traded Deaths: {scored['c9_traded_deaths'].mean():.2f} | "
+        f"Actual KM: {scored['c9_round_kill_majority'].mean() * 100:.1f}% | "
+        f"Mean Pred: {scored['pred_kill_majority_prob'].mean() * 100:.1f}%"
+    )
+
+    st.dataframe(
+        scored_display[display_cols].round({"pred_kill_majority_prob": 3}),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     st.download_button(
         label="Download Scored Slice (CSV)",
-        data=scored[display_cols].to_csv(index=False).encode("utf-8"),
+        data=scored[export_cols].to_csv(index=False).encode("utf-8"),
         file_name=f"c9_scored_series_{selected_series}.csv",
         mime="text/csv",
     )
 
     st.subheader("Calibration, Probability Distribution & Model Surprises")
     ch1, ch2 = st.columns(2)
+
     with ch1:
-        st.caption("Actual Kill-Majority Rate vs. Mean Predicted Prob by Opening Duel")
+        st.caption("Actual Kill-Majority vs. Mean Predicted Prob (Grouped, 0–1)")
         cal_df = (
-            scored.groupby("c9_first_kill", as_index=True)[
+            scored.groupby("c9_first_kill", as_index=False)[
                 ["c9_round_kill_majority", "pred_kill_majority_prob"]
             ]
             .mean()
-            .rename(
-                columns={
-                    "c9_round_kill_majority": "actual_rate",
-                    "pred_kill_majority_prob": "mean_pred_prob",
-                }
+            .assign(duel=lambda d: d["c9_first_kill"].map({0: "No First Kill", 1: "First Kill"}))
+            .melt(
+                id_vars="duel",
+                value_vars=["c9_round_kill_majority", "pred_kill_majority_prob"],
+                var_name="metric",
+                value_name="rate",
             )
         )
-        cal_df.index = cal_df.index.map({0: "No First Kill (0)", 1: "First Kill (1)"})
-        st.bar_chart(cal_df)
+        cal_chart = (
+            alt.Chart(cal_df)
+            .mark_bar()
+            .encode(
+                x=alt.X("metric:N", axis=None),
+                y=alt.Y("rate:Q", scale=alt.Scale(domain=[0, 1]), title="Rate / Probability"),
+                color="metric:N",
+                column=alt.Column("duel:N", header=alt.Header(title=None)),
+                tooltip=["duel", "metric", alt.Tooltip("rate:Q", format=".3f")],
+            )
+            .properties(width=140, height=220)
+        )
+        st.altair_chart(cal_chart)
 
     with ch2:
-        st.caption("Predicted Kill-Majority Probability Distribution (Active Slice)")
-        bins = pd.cut(scored["pred_kill_majority_prob"], bins=np.linspace(0, 1, 11))
-        hist_df = bins.value_counts().sort_index().rename("rounds")
-        hist_df.index = hist_df.index.astype(str)
-        st.bar_chart(hist_df)
+        st.caption("Predicted Kill-Majority Probability Distribution (Floor = 0)")
+        bin_edges = np.linspace(0, 1, 11)
+        bins = pd.cut(scored["pred_kill_majority_prob"], bins=bin_edges, include_lowest=True)
+        hist_df = (
+            bins.value_counts()
+            .sort_index()
+            .rename_axis("bin")
+            .reset_index(name="rounds")
+        )
+        hist_df["bin"] = hist_df["bin"].astype(str)
+        if not hist_df.empty:
+            hist_df.loc[hist_df.index[0], "bin"] = "[0.0, 0.1]"
+        hist_chart = (
+            alt.Chart(hist_df)
+            .mark_bar()
+            .encode(
+                x=alt.X("bin:N", sort=None, axis=alt.Axis(labelAngle=-35, title=None)),
+                y=alt.Y(
+                    "rounds:Q",
+                    scale=alt.Scale(domain=[0, max(1, int(hist_df["rounds"].max()) + 2)]),
+                    title="Rounds",
+                ),
+                tooltip=["bin", "rounds"],
+            )
+            .properties(height=220)
+        )
+        st.altair_chart(hist_chart, use_container_width=True)
 
     c_rec, c_thr = st.columns(2)
     with c_rec:
         st.markdown("**First-Death Recoveries (`FD=1`, `KM=1`)**")
-        rec_df = scored[
-            (scored["c9_first_death"] == 1) & (scored["c9_round_kill_majority"] == 1)
-        ].sort_values("pred_kill_majority_prob", ascending=True)
+        rec_df = (
+            scored[(scored["c9_first_death"] == 1) & (scored["c9_round_kill_majority"] == 1)]
+            .sort_values("pred_kill_majority_prob", ascending=True)
+            .copy()
+        )
         if rec_df.empty:
             st.caption("None in this filter slice.")
         else:
+            rec_df["game_short"] = rec_df["game_id"].astype(str).str.slice(0, 8) + "…"
             st.dataframe(
-                rec_df[["round_seq", "c9_side", "c9_traded_deaths", "pred_kill_majority_prob"]].head(5),
+                rec_df[
+                    ["game_short", "round_seq", "c9_side", "c9_traded_deaths", "pred_kill_majority_prob"]
+                ]
+                .head(5)
+                .round({"pred_kill_majority_prob": 3}),
                 use_container_width=True,
                 hide_index=True,
             )
 
     with c_thr:
         st.markdown("**First-Kill Drops (`FK=1`, `KM=0`)**")
-        thr_df = scored[
-            (scored["c9_first_kill"] == 1) & (scored["c9_round_kill_majority"] == 0)
-        ].sort_values("pred_kill_majority_prob", ascending=False)
+        thr_df = (
+            scored[(scored["c9_first_kill"] == 1) & (scored["c9_round_kill_majority"] == 0)]
+            .sort_values("pred_kill_majority_prob", ascending=False)
+            .copy()
+        )
         if thr_df.empty:
             st.caption("None in this filter slice.")
         else:
+            thr_df["game_short"] = thr_df["game_id"].astype(str).str.slice(0, 8) + "…"
             st.dataframe(
-                thr_df[["round_seq", "c9_side", "c9_traded_deaths", "pred_kill_majority_prob"]].head(5),
+                thr_df[
+                    ["game_short", "round_seq", "c9_side", "c9_traded_deaths", "pred_kill_majority_prob"]
+                ]
+                .head(5)
+                .round({"pred_kill_majority_prob": 3}),
                 use_container_width=True,
                 hide_index=True,
             )
 
     st.caption("Biggest Model Surprises (highest |actual - predicted| in active slice)")
-    surprises = scored.sort_values("abs_error", ascending=False).head(5)
+    surprises = scored.sort_values("abs_error", ascending=False).head(5).copy()
+    surprises["game_short"] = surprises["game_id"].astype(str).str.slice(0, 8) + "…"
     st.dataframe(
-        surprises[display_cols + ["abs_error"]],
+        surprises[display_cols + ["abs_error"]].round(
+            {"pred_kill_majority_prob": 3, "abs_error": 3}
+        ),
         use_container_width=True,
         hide_index=True,
     )
@@ -469,10 +597,9 @@ def main() -> None:
                         st.error(f"OpenRouter call failed: {exc}")
 
         else:
-            st.caption("Using built-in deterministic baseline (zero API calls, safe for live judging).")
-            if st.button("Generate Coaching Brief"):
-                for bullet in deterministic_brief(summary, active_slice):
-                    st.markdown(f"* {bullet}")
+            st.caption("Deterministic baseline is already displayed above (zero API calls).")
+            if st.button("Refresh Deterministic Brief"):
+                st.rerun()
 
 
 if __name__ == "__main__":
